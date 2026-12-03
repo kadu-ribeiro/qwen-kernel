@@ -7,6 +7,9 @@ pub mod split;
 pub mod template;
 pub mod tokenizer;
 
+#[cfg(test)]
+mod test_support;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

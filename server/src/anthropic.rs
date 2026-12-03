@@ -12,12 +12,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
-use crate::engine::{FinishReason, Sampling};
+use crate::engine::{FinishReason, Sampling, SlotEvent};
 use crate::http::{
     AppState, FinishKind, Generation, Prompt, StopDetector, collect_generation,
     decode_tokens_lossless, parse_json, prepare_generation, require_json, resolve_sampling,
@@ -721,49 +722,84 @@ pub async fn messages(
     }
 }
 
-async fn handle_messages(state: AppState, headers: HeaderMap, body: Bytes) -> Result<Response> {
-    require_json(&headers)?;
-    let mut req: MessagesReq = parse_json(&body)?;
-    if req.messages.is_empty() {
-        return Err(ServerError::bad_request("messages must not be empty"));
+pub(crate) struct Turn {
+    generation: Generation,
+    prompt: String,
+    specs: Vec<ToolSpec>,
+    max_tokens: Option<u32>,
+    stops: Vec<String>,
+    sampling: Sampling,
+    rx: Receiver<SlotEvent>,
+}
+
+impl Turn {
+    pub(crate) fn input_tokens(&self) -> usize {
+        self.generation.prompt_ids.len()
     }
-    let model = req.model.clone().unwrap_or_else(|| state.model_alias.clone());
-    let prompt = fit_to_context(&state, &mut req)?;
+}
+
+#[cfg(test)]
+impl Turn {
+    pub(crate) fn replaying(mut self, events: Vec<SlotEvent>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(events.len().max(1));
+        for event in events {
+            tx.try_send(event).expect("replay channel has room");
+        }
+        self.rx = rx;
+        self
+    }
+}
+
+pub(crate) fn start_turn(
+    state: &AppState,
+    req: &mut MessagesReq,
+    sampling: Sampling,
+) -> Result<Turn> {
+    let prompt = fit_to_context(state, req)?;
     let specs = tool_specs(&req.tools);
-    let sampling = resolve_sampling(req.temperature, req.top_p, None);
-    let mut generation = prepare_generation(&state, Prompt::Text(prompt.clone()), req.max_tokens)?;
-    generation.snap_prefix = history_boundary(&state, &prompt);
+    let mut generation = prepare_generation(state, Prompt::Text(prompt.clone()), req.max_tokens)?;
+    generation.snap_prefix = history_boundary(state, &prompt);
     let rx = submit_generation(
-        &state,
+        state,
         &generation.prompt_ids,
         generation.max_gen,
         generation.snap_prefix,
         sampling,
     )?;
-    if req.stream {
-        let job = StreamJob {
-            generation,
-            prompt,
-            specs,
-            max_tokens: req.max_tokens,
-            stops: req.stop_sequences,
-            model,
-            sampling,
-        };
-        let stream = stream_messages(state, rx, job);
-        return Ok(Sse::new(stream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-            .into_response());
-    }
+    Ok(Turn {
+        generation,
+        prompt,
+        specs,
+        max_tokens: req.max_tokens,
+        stops: std::mem::take(&mut req.stop_sequences),
+        sampling,
+        rx,
+    })
+}
 
-    let input_tokens = generation.prompt_ids.len();
-    let mut rx = rx;
+pub(crate) struct Generated {
+    pub(crate) events: Vec<ParsedEvent>,
+    pub(crate) finish: FinishKind,
+    pub(crate) stopping_word: String,
+    pub(crate) output_tokens: usize,
+}
+
+pub(crate) async fn collect_turn(state: &AppState, turn: Turn) -> Result<Generated> {
+    let Turn {
+        prompt,
+        specs,
+        max_tokens,
+        stops,
+        sampling,
+        mut rx,
+        ..
+    } = turn;
     let mut prompt_text = prompt;
     let mut attempts = 0usize;
     let mut output_tokens = 0usize;
     let mut events: Vec<ParsedEvent> = Vec::new();
     let (finish, stopping_word) = loop {
-        let completed = collect_generation(&state, rx, &req.stop_sequences).await?;
+        let completed = collect_generation(state, rx, &stops).await?;
         output_tokens += completed.tokens.len();
         let mut parser = OutputParser::for_template(&specs, &state.chat_template);
         let mut batch = parser.push(&completed.content);
@@ -790,10 +826,10 @@ async fn handle_messages(state: AppState, headers: HeaderMap, body: Bytes) -> Re
                 state.chat_template.gen_cue(),
             );
             let resubmit =
-                prepare_generation(&state, Prompt::Text(next_prompt.clone()), req.max_tokens)
+                prepare_generation(state, Prompt::Text(next_prompt.clone()), max_tokens)
                     .and_then(|mut next| {
-                        next.snap_prefix = history_boundary(&state, &next_prompt);
-                        submit_generation(&state, &next.prompt_ids, next.max_gen, next.snap_prefix, sampling)
+                        next.snap_prefix = history_boundary(state, &next_prompt);
+                        submit_generation(state, &next.prompt_ids, next.max_gen, next.snap_prefix, sampling)
                     });
             if let Ok(next_rx) = resubmit {
                 tracing::warn!(
@@ -814,6 +850,37 @@ async fn handle_messages(state: AppState, headers: HeaderMap, body: Bytes) -> Re
         events.extend(batch);
         break (completed.finish, completed.stopping_word);
     };
+    Ok(Generated {
+        events,
+        finish,
+        stopping_word,
+        output_tokens,
+    })
+}
+
+async fn handle_messages(state: AppState, headers: HeaderMap, body: Bytes) -> Result<Response> {
+    require_json(&headers)?;
+    let mut req: MessagesReq = parse_json(&body)?;
+    if req.messages.is_empty() {
+        return Err(ServerError::bad_request("messages must not be empty"));
+    }
+    let model = req.model.clone().unwrap_or_else(|| state.model_alias.clone());
+    let sampling = resolve_sampling(req.temperature, req.top_p, None);
+    let turn = start_turn(&state, &mut req, sampling)?;
+    if req.stream {
+        let stream = stream_messages(state, turn, model);
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response());
+    }
+
+    let input_tokens = turn.input_tokens();
+    let Generated {
+        events,
+        finish,
+        stopping_word,
+        output_tokens,
+    } = collect_turn(&state, turn).await?;
 
     let mut content = Vec::new();
     let mut tool_calls = 0usize;
@@ -996,45 +1063,22 @@ fn block_stop(index: usize) -> Event {
     )
 }
 
-/// Everything `stream_messages` needs beyond the state and the first
-/// generation's event channel; `prompt`/`max_tokens` allow re-prompting after
-/// a malformed tool call.
-struct StreamJob {
-    generation: Generation,
-    prompt: String,
-    specs: Vec<ToolSpec>,
-    max_tokens: Option<u32>,
-    stops: Vec<String>,
-    model: String,
-    sampling: Sampling,
+pub(crate) enum TurnEvent {
+    Parsed(ParsedEvent),
+    Error(String),
+    Done {
+        finish: FinishKind,
+        stopping_word: String,
+        output_tokens: usize,
+    },
 }
 
-fn stream_messages(
-    state: AppState,
-    rx: tokio::sync::mpsc::Receiver<crate::engine::SlotEvent>,
-    job: StreamJob,
-) -> impl Stream<Item = std::result::Result<Event, axum::Error>> {
+pub(crate) fn stream_turn(state: AppState, turn: Turn) -> impl Stream<Item = TurnEvent> {
     stream! {
-        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-        yield Ok(sse("message_start", json!({
-            "type": "message_start",
-            "message": {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "model": job.model.clone(),
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": { "input_tokens": job.generation.prompt_ids.len(), "output_tokens": 0 }
-            }
-        })));
-        yield Ok(sse("ping", json!({ "type": "ping" })));
-
-        let mut rx = rx;
-        let mut prompt_text = job.prompt;
+        let Turn { prompt, specs, max_tokens, stops, sampling, mut rx, .. } = turn;
+        let mut prompt_text = prompt;
         let mut attempts = 0usize;
-        let mut emitter = BlockEmitter::new();
+        let mut tool_calls = 0usize;
         let mut finish;
         let mut stopping_word = String::new();
         let mut output_tokens = 0usize;
@@ -1042,14 +1086,14 @@ fn stream_messages(
         // emitted as plain text at the end so nothing is silently lost.
         let mut leftover: Vec<String> = Vec::new();
         loop {
-            let mut stop = StopDetector::new(&job.stops);
-            let mut parser = OutputParser::for_template(&job.specs, &state.chat_template);
+            let mut stop = StopDetector::new(&stops);
+            let mut parser = OutputParser::for_template(&specs, &state.chat_template);
             let mut raw_text = String::new();
             let mut malformed: Vec<(String, String)> = Vec::new();
             finish = FinishKind::Limit;
             while let Some(event) = rx.recv().await {
                 match event {
-                    crate::engine::SlotEvent::Tokens(ids) => {
+                    SlotEvent::Tokens(ids) => {
                         output_tokens += ids.len();
                         let text = decode_tokens_lossless(&state, &ids).unwrap_or_default();
                         if let Some(hit) = stop.push(&text) {
@@ -1063,22 +1107,18 @@ fn stream_messages(
                             match parsed {
                                 ParsedEvent::Malformed { raw, error } => malformed.push((raw, error)),
                                 other => {
-                                    for event in emitter.on_event(other) {
-                                        yield Ok(event);
-                                    }
+                                    tool_calls += usize::from(matches!(other, ParsedEvent::ToolCall { .. }));
+                                    yield TurnEvent::Parsed(other);
                                 }
                             }
                         }
                     }
-                    crate::engine::SlotEvent::Done { reason } => {
+                    SlotEvent::Done { reason } => {
                         finish = if reason == FinishReason::Eos { FinishKind::Eos } else { FinishKind::Limit };
                         break;
                     }
-                    crate::engine::SlotEvent::Error(message) => {
-                        yield Ok(sse("error", json!({
-                            "type": "error",
-                            "error": { "type": "api_error", "message": message }
-                        })));
+                    SlotEvent::Error(message) => {
+                        yield TurnEvent::Error(message);
                         return;
                     }
                 }
@@ -1092,9 +1132,8 @@ fn stream_messages(
                 match parsed {
                     ParsedEvent::Malformed { raw, error } => malformed.push((raw, error)),
                     other => {
-                        for event in emitter.on_event(other) {
-                            yield Ok(event);
-                        }
+                        tool_calls += usize::from(matches!(other, ParsedEvent::ToolCall { .. }));
+                        yield TurnEvent::Parsed(other);
                     }
                 }
             }
@@ -1103,7 +1142,7 @@ fn stream_messages(
             // call with no valid one alongside gets a synthetic error result
             // and another chance, instead of ending the turn.
             if !malformed.is_empty()
-                && emitter.tool_calls == 0
+                && tool_calls == 0
                 && finish == FinishKind::Eos
                 && attempts < MAX_TOOL_RETRIES
             {
@@ -1115,10 +1154,10 @@ fn stream_messages(
                     state.chat_template.gen_cue(),
                 );
                 let resubmit =
-                    prepare_generation(&state, Prompt::Text(next_prompt.clone()), job.max_tokens)
+                    prepare_generation(&state, Prompt::Text(next_prompt.clone()), max_tokens)
                         .and_then(|mut next| {
                             next.snap_prefix = history_boundary(&state, &next_prompt);
-                            submit_generation(&state, &next.prompt_ids, next.max_gen, next.snap_prefix, job.sampling)
+                            submit_generation(&state, &next.prompt_ids, next.max_gen, next.snap_prefix, sampling)
                         });
                 match resubmit {
                     Ok(next_rx) => {
@@ -1137,33 +1176,76 @@ fn stream_messages(
                     }
                 }
             }
-            if emitter.tool_calls == 0 {
+            if tool_calls == 0 {
                 leftover = malformed.into_iter().map(|(raw, _)| raw).collect();
             }
             break;
         }
 
         for raw in leftover {
-            for event in emitter.on_event(ParsedEvent::Text(malformed_fallback(&raw))) {
-                yield Ok(event);
+            yield TurnEvent::Parsed(ParsedEvent::Text(malformed_fallback(&raw)));
+        }
+        yield TurnEvent::Done { finish, stopping_word, output_tokens };
+    }
+}
+
+fn stream_messages(
+    state: AppState,
+    turn: Turn,
+    model: String,
+) -> impl Stream<Item = std::result::Result<Event, axum::Error>> {
+    stream! {
+        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+        yield Ok(sse("message_start", json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": turn.input_tokens(), "output_tokens": 0 }
+            }
+        })));
+        yield Ok(sse("ping", json!({ "type": "ping" })));
+
+        let mut emitter = BlockEmitter::new();
+        let mut events = std::pin::pin!(stream_turn(state, turn));
+        while let Some(event) = events.next().await {
+            match event {
+                TurnEvent::Parsed(parsed) => {
+                    for event in emitter.on_event(parsed) {
+                        yield Ok(event);
+                    }
+                }
+                TurnEvent::Error(message) => {
+                    yield Ok(sse("error", json!({
+                        "type": "error",
+                        "error": { "type": "api_error", "message": message }
+                    })));
+                    return;
+                }
+                TurnEvent::Done { finish, stopping_word, output_tokens } => {
+                    for event in emitter.finish() {
+                        yield Ok(event);
+                    }
+                    let reason = stop_reason(finish, emitter.tool_calls);
+                    let stop_sequence = if finish == FinishKind::Word {
+                        Value::String(stopping_word)
+                    } else {
+                        Value::Null
+                    };
+                    yield Ok(sse("message_delta", json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": reason, "stop_sequence": stop_sequence },
+                        "usage": { "output_tokens": output_tokens }
+                    })));
+                    yield Ok(sse("message_stop", json!({ "type": "message_stop" })));
+                }
             }
         }
-        for event in emitter.finish() {
-            yield Ok(event);
-        }
-
-        let reason = stop_reason(finish, emitter.tool_calls);
-        let stop_sequence = if finish == FinishKind::Word {
-            Value::String(stopping_word)
-        } else {
-            Value::Null
-        };
-        yield Ok(sse("message_delta", json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": reason, "stop_sequence": stop_sequence },
-            "usage": { "output_tokens": output_tokens }
-        })));
-        yield Ok(sse("message_stop", json!({ "type": "message_stop" })));
     }
 }
 
@@ -1470,6 +1552,127 @@ mod tests {
         let got = collect(events);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "ls");
+    }
+
+    fn turn_request(stops: &[&str]) -> MessagesReq {
+        req_from_json(json!({
+            "max_tokens": 4,
+            "stop_sequences": stops,
+            "tools": [{ "name": "shell", "input_schema": { "type": "object", "properties": { "command": {} } } }],
+            "messages": [{ "role": "user", "content": "go" }]
+        }))
+    }
+
+    fn summarize(events: Vec<ParsedEvent>) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (kind, text) in collect(events) {
+            match out.last_mut() {
+                Some((last, merged)) if last == "text" && kind == "text" => merged.push_str(&text),
+                _ => out.push((kind, text)),
+            }
+        }
+        out
+    }
+
+    async fn both_paths(
+        harness: &crate::test_support::Harness,
+        stops: &[&str],
+        output: &str,
+    ) -> (
+        (Vec<(String, String)>, FinishKind, String, usize),
+        (Vec<(String, String)>, FinishKind, String, usize),
+    ) {
+        let collected = collect_turn(
+            &harness.state,
+            harness.turn(&mut turn_request(stops), output),
+        )
+        .await
+        .expect("turn completes");
+        let mut streamed = Vec::new();
+        let mut done = None;
+        let events: Vec<TurnEvent> = stream_turn(
+            harness.state.clone(),
+            harness.turn(&mut turn_request(stops), output),
+        )
+        .collect()
+        .await;
+        for event in events {
+            match event {
+                TurnEvent::Parsed(parsed) => streamed.push(parsed),
+                TurnEvent::Error(message) => panic!("stream error: {message}"),
+                TurnEvent::Done {
+                    finish,
+                    stopping_word,
+                    output_tokens,
+                } => done = Some((finish, stopping_word, output_tokens)),
+            }
+        }
+        let (finish, stopping_word, output_tokens) = done.expect("stream ends with Done");
+        (
+            (
+                summarize(collected.events),
+                collected.finish,
+                collected.stopping_word,
+                collected.output_tokens,
+            ),
+            (summarize(streamed), finish, stopping_word, output_tokens),
+        )
+    }
+
+    #[tokio::test]
+    async fn streaming_and_collected_turns_agree() {
+        let harness = crate::test_support::Harness::new(true);
+        let output = "plan</think>\n\nChecking.\n<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>";
+        let (collected, streamed) = both_paths(&harness, &[], output).await;
+        assert_eq!(collected, streamed);
+        let (events, finish, _, tokens) = collected;
+        assert_eq!(finish, FinishKind::Eos);
+        assert_eq!(tokens, output.len());
+        assert_eq!(events[0], ("text".to_owned(), "\n\nChecking.\n".to_owned()));
+        assert_eq!(
+            events[1],
+            ("shell".to_owned(), "{\"command\":\"ls\"}".to_owned())
+        );
+        assert_eq!(stop_reason(finish, 1), "tool_use");
+    }
+
+    #[tokio::test]
+    async fn stop_sequence_ends_both_paths() {
+        let harness = crate::test_support::Harness::new(false);
+        let (collected, streamed) = both_paths(&harness, &["STOP"], "abc STOP def").await;
+        assert_eq!(collected, streamed);
+        let (events, finish, word, _) = collected;
+        assert_eq!(events, vec![("text".to_owned(), "abc ".to_owned())]);
+        assert_eq!((finish, word.as_str()), (FinishKind::Word, "STOP"));
+    }
+
+    #[tokio::test]
+    async fn malformed_call_beside_valid_call_is_dropped_only_when_streaming() {
+        let harness = crate::test_support::Harness::new(false);
+        let output = "<tool_call>{\"name\": \"shell\", \"arguments\": {}}</tool_call><tool_call>not json</tool_call>";
+        let (collected, streamed) = both_paths(&harness, &[], output).await;
+        assert_eq!(collected.0.len(), 2);
+        assert_eq!(
+            collected.0[1],
+            ("malformed".to_owned(), "not json".to_owned())
+        );
+        assert_eq!(streamed.0, vec![("shell".to_owned(), "{}".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn malformed_only_call_is_retried_in_both_paths() {
+        let harness = crate::test_support::Harness::new(false);
+        let output = "<tool_call>not json</tool_call>";
+        let (collected, streamed) = both_paths(&harness, &[], output).await;
+        assert_eq!(collected, streamed);
+        let (events, finish, _, tokens) = collected;
+        assert!(
+            events
+                .iter()
+                .all(|(kind, text)| kind == "text" && !text.contains("not json"))
+        );
+        assert_eq!(finish, FinishKind::Limit);
+        assert_eq!(tokens, output.len() + 4);
     }
 
     #[test]
