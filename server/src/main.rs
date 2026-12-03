@@ -43,6 +43,8 @@ struct Cli {
     /// driver's [split-cache] (QK_PCACHE entries), not the engine's pcache.
     #[arg(long, env = "QK_LOCAL_DRIVER")]
     local_driver: bool,
+    #[arg(long, env = "QK_THINKING")]
+    thinking: bool,
     #[arg(long, default_value_t = 64)]
     queue: usize,
     #[arg(long, value_enum, default_value_t = CliTemplateMode::Auto)]
@@ -76,10 +78,13 @@ async fn main() -> anyhow::Result<()> {
         CliTemplateMode::Auto => TemplateMode::Auto,
         CliTemplateMode::Builtin => TemplateMode::Builtin,
     };
-    let chat_template = Arc::new(ChatTemplate::new(metadata.chat_template, template_mode));
+    let chat_template =
+        Arc::new(ChatTemplate::new(metadata.chat_template, template_mode).with_thinking(cli.thinking));
     tracing::info!(
         "generation cue: {}",
-        if chat_template.gen_cue().contains("<think>") {
+        if chat_template.opens_think() {
+            "open think block (model reasons before answering; reasoning not returned)"
+        } else if chat_template.gen_cue().contains("<think>") {
             "think scaffold (Qwen3.6 shape)"
         } else {
             "plain assistant turn (instruct shape)"

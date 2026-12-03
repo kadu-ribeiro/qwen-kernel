@@ -22,12 +22,14 @@ pub enum TemplateMode {
 /// anthropic renderer and the cache-boundary logic must both go through
 /// [`ChatTemplate::gen_cue`].
 pub const CUE_THINK: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+pub const CUE_THINK_OPEN: &str = "<|im_start|>assistant\n<think>\n";
 pub const CUE_PLAIN: &str = "<|im_start|>assistant\n";
 
 #[derive(Clone)]
 pub struct ChatTemplate {
     source: Option<String>,
     think_cue: bool,
+    thinking: bool,
 }
 
 impl ChatTemplate {
@@ -42,7 +44,16 @@ impl ChatTemplate {
         } else {
             source
         };
-        Self { source, think_cue }
+        Self { source, think_cue, thinking: false }
+    }
+
+    pub fn with_thinking(mut self, thinking: bool) -> Self {
+        self.thinking = thinking;
+        self
+    }
+
+    pub fn opens_think(&self) -> bool {
+        self.think_cue && self.thinking
     }
 
     pub fn source(&self) -> &str {
@@ -50,7 +61,9 @@ impl ChatTemplate {
     }
 
     pub fn gen_cue(&self) -> &'static str {
-        if self.think_cue {
+        if self.opens_think() {
+            CUE_THINK_OPEN
+        } else if self.think_cue {
             CUE_THINK
         } else {
             CUE_PLAIN

@@ -23,6 +23,7 @@ use crate::http::{
     decode_tokens_lossless, parse_json, prepare_generation, require_json, resolve_sampling,
     submit_generation,
 };
+use crate::template::ChatTemplate;
 use crate::{Result, ServerError};
 
 const TOOL_OPEN: &str = "<tool_call>";
@@ -515,6 +516,14 @@ impl OutputParser {
         }
     }
 
+    pub fn for_template(tools: &[ToolSpec], template: &ChatTemplate) -> Self {
+        let mut parser = Self::new(tools);
+        if template.opens_think() {
+            parser.state = ParseState::Think;
+        }
+        parser
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<ParsedEvent> {
         self.buf.push_str(text);
         let mut out = Vec::new();
@@ -756,7 +765,7 @@ async fn handle_messages(state: AppState, headers: HeaderMap, body: Bytes) -> Re
     let (finish, stopping_word) = loop {
         let completed = collect_generation(&state, rx, &req.stop_sequences).await?;
         output_tokens += completed.tokens.len();
-        let mut parser = OutputParser::new(&specs);
+        let mut parser = OutputParser::for_template(&specs, &state.chat_template);
         let mut batch = parser.push(&completed.content);
         batch.extend(parser.finish());
         let has_tool_call = batch
@@ -1034,7 +1043,7 @@ fn stream_messages(
         let mut leftover: Vec<String> = Vec::new();
         loop {
             let mut stop = StopDetector::new(&job.stops);
-            let mut parser = OutputParser::new(&job.specs);
+            let mut parser = OutputParser::for_template(&job.specs, &state.chat_template);
             let mut raw_text = String::new();
             let mut malformed: Vec<(String, String)> = Vec::new();
             finish = FinishKind::Limit;
