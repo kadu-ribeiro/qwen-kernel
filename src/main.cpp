@@ -3572,7 +3572,7 @@ bool qk_engine::open(const char* path, const qk_config& cfg, char* err, size_t e
     // 65536 fits the split-80B shape on both boxes (head 3 attn layers ~1.6 GB,
     // worker 9 layers ~4.8 GB at 2 slots); single-box 35B stays at 32768 by
     // deployment config (measured VRAM fit on the 20 GB card).
-    if (nSlots < 1 || nSlots > 16 || nCtx < 64 || nCtx > 65536 || chunkN < 1 || chunkN > 32)
+    if (nSlots < 1 || nSlots > 16 || nCtx < 64 || nCtx > 131072 || chunkN < 1 || chunkN > 32)
         return fail("qk_open: bad config");
     initVk(c, "libqk");  // shader dir resolved via QK_SHADER_DIR
     if (!g.open(path)) return fail("qk_open: cannot open GGUF");
