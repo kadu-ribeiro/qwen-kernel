@@ -26,6 +26,18 @@ impl Drop for TestServer {
 }
 
 pub async fn spawn_server(model: &Path, queue: usize, slots: u32) -> anyhow::Result<TestServer> {
+    // Roomy enough that fit_to_context's generation reserve (n_ctx/8)
+    // never rejects the short fixture prompts; tests that need a tight
+    // window should spawn their own config.
+    spawn_server_with_ctx(model, queue, slots, 256).await
+}
+
+pub async fn spawn_server_with_ctx(
+    model: &Path,
+    queue: usize,
+    slots: u32,
+    n_ctx: u32,
+) -> anyhow::Result<TestServer> {
     let metadata = gguf::read_metadata(model)?;
     let tokenizer = Arc::new(Tokenizer::from_config(metadata.tokenizer)?);
     let engine = EngineThread::start(
@@ -33,10 +45,7 @@ pub async fn spawn_server(model: &Path, queue: usize, slots: u32) -> anyhow::Res
         model,
         QkConfig {
             n_slots: slots,
-            // Roomy enough that fit_to_context's generation reserve (n_ctx/8)
-            // never rejects the short fixture prompts; tests that need a tight
-            // window should spawn their own config.
-            n_ctx: 256,
+            n_ctx,
             chunk: 4,
         },
         None,

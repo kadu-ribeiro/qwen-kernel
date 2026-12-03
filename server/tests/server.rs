@@ -4,7 +4,7 @@ use futures::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use common::{spawn_server, write_toy_gguf};
+use common::{spawn_server, spawn_server_with_ctx, write_toy_gguf};
 
 fn recur(seed: u32, n: usize) -> Vec<u32> {
     let mut prev = seed;
@@ -254,5 +254,156 @@ async fn concurrent_requests_do_not_mix_tokens() -> anyhow::Result<()> {
         let (seed, tokens) = task.await??;
         assert_eq!(tokens, json!(recur(seed, 4)));
     }
+    Ok(())
+}
+
+fn chat_tool_request(stream: bool) -> Value {
+    json!({
+        "model": "qwen",
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "shell", "arguments": "{\"command\":[\"ls\"]}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.txt"}
+        ],
+        "tools": [{"type": "function", "function": {
+            "name": "shell",
+            "description": "run a command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "array"}}}
+        }}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "max_completion_tokens": 4,
+        "stream": stream,
+        "stream_options": {"include_usage": true},
+        "reasoning_effort": "high"
+    })
+}
+
+#[tokio::test]
+async fn openai_chat_with_tools_non_streaming() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = write_toy_gguf(&dir.path().join("toy.gguf"))?;
+    let server = spawn_server_with_ctx(&model, 8, 2, 2048).await?;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{}/v1/chat/completions", server.base_url))
+        .json(&chat_tool_request(false))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await?;
+    assert_eq!(body["object"], "chat.completion");
+    assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert!(body["created"].as_u64().unwrap() > 0);
+    let choice = &body["choices"][0];
+    assert_eq!(choice["index"], 0);
+    assert_eq!(choice["message"]["role"], "assistant");
+    assert!(choice["message"]["content"].is_string());
+    assert_eq!(choice["finish_reason"], "length");
+    let prompt_tokens = body["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(prompt_tokens > 0);
+    assert_eq!(body["usage"]["completion_tokens"], 4);
+    assert_eq!(body["usage"]["total_tokens"], prompt_tokens + 4);
+
+    let bad = client
+        .post(format!("{}/v1/chat/completions", server.base_url))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"description": "no name"}}]
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let bad_body: Value = bad.json().await?;
+    assert_eq!(bad_body["error"]["type"], "invalid_request_error");
+    Ok(())
+}
+
+#[tokio::test]
+async fn openai_chat_with_tools_streaming() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = write_toy_gguf(&dir.path().join("toy.gguf"))?;
+    let server = spawn_server_with_ctx(&model, 8, 2, 2048).await?;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{}/v1/chat/completions", server.base_url))
+        .json(&chat_tool_request(true))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/event-stream")
+    );
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        body.extend(chunk?);
+    }
+    let text = String::from_utf8(body)?;
+    let data: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert_eq!(data.last(), Some(&"[DONE]"));
+    let chunks: Vec<Value> = data[..data.len() - 1]
+        .iter()
+        .map(|chunk| serde_json::from_str(chunk).unwrap())
+        .collect();
+    assert!(chunks.len() >= 3);
+    for chunk in &chunks {
+        assert_eq!(chunk["object"], "chat.completion.chunk");
+        assert_eq!(chunk["id"], chunks[0]["id"]);
+    }
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    let finish = &chunks[chunks.len() - 2];
+    assert_eq!(finish["choices"][0]["delta"], json!({}));
+    assert_eq!(finish["choices"][0]["finish_reason"], "length");
+    let usage = &chunks[chunks.len() - 1];
+    assert_eq!(usage["choices"], json!([]));
+    assert!(usage["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(usage["usage"]["completion_tokens"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn openai_chat_without_tools_keeps_legacy_shape() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = write_toy_gguf(&dir.path().join("toy.gguf"))?;
+    let server = spawn_server(&model, 8, 2).await?;
+    let client = reqwest::Client::new();
+
+    let body: Value = client
+        .post(format!("{}/v1/chat/completions", server.base_url))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "abc"}],
+            "tools": [],
+            "max_tokens": 4
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(body["object"], "chat.completion");
+    assert!(body.get("created").is_none());
+    assert_eq!(
+        body["choices"][0]["message"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["role", "content"]
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    assert_eq!(body["usage"]["completion_tokens"], 4);
     Ok(())
 }

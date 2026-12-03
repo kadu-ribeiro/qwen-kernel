@@ -73,6 +73,26 @@ endpoint use the Anthropic error shape
 (`{"type":"error","error":{"type":"...","message":"..."}}`). Image content is
 rejected.
 
+### OpenAI tool calling (`/v1/chat/completions`)
+
+A chat request with a non-empty `tools` list, a `tool` message, assistant
+`tool_calls` or null `content` runs on the `/v1/messages` machinery: leading
+`system`/`developer` messages become the system prompt, consecutive `tool`
+messages become one user turn of `<tool_response>` blocks, and assistant
+`tool_calls` (`function.arguments` as a JSON string) re-render as `<tool_call>`
+history. Generation, tool-call parsing, recovery and retry are shared.
+Responses carry `message.tool_calls` (`id: "call_..."`, `type: "function"`,
+`function.arguments` as a JSON string) with `finish_reason: "tool_calls"`;
+reasoning is never returned. Streaming sends a `delta.role` chunk,
+`delta.content` pieces, one `delta.tool_calls` chunk per call (whole arguments
+at once), a final chunk with `finish_reason`, a `choices: []` usage chunk when
+`stream_options.include_usage` is set, then `data: [DONE]`.
+`tool_choice: "none"` renders without tools and returns any generated call as
+text; `"required"` and named choices behave like `"auto"`;
+`parallel_tool_calls: false` keeps only the first call. `max_completion_tokens`
+wins over `max_tokens`, `stop` may be a string or a list, and unknown fields
+are ignored. Requests without tools keep the plain chat behavior.
+
 ## Engine Library Contract
 
 The engine library is loaded at startup with `dlopen` through `libloading`.

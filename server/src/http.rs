@@ -265,6 +265,9 @@ async fn openai_chat_completion(
     body: Bytes,
 ) -> Result<Response> {
     require_json(&headers)?;
+    if crate::openai::needs_tools(&body) {
+        return crate::openai::chat_completion(state, &body).await;
+    }
     let req: ChatReq = parse_json(&body)?;
     let sampling = resolve_sampling(req.temperature, req.top_p, req.seed);
     let messages = normalize_messages(req.messages)?;

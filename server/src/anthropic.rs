@@ -54,73 +54,73 @@ fn history_boundary(state: &AppState, prompt: &str) -> u32 {
 
 #[derive(Deserialize)]
 pub struct MessagesReq {
-    model: Option<String>,
-    max_tokens: Option<u32>,
+    pub(crate) model: Option<String>,
+    pub(crate) max_tokens: Option<u32>,
     #[serde(default)]
-    stream: bool,
-    system: Option<SystemField>,
+    pub(crate) stream: bool,
+    pub(crate) system: Option<SystemField>,
     #[serde(default)]
-    messages: Vec<AnthropicMessage>,
+    pub(crate) messages: Vec<AnthropicMessage>,
     #[serde(default)]
-    tools: Vec<ToolDef>,
+    pub(crate) tools: Vec<ToolDef>,
     #[serde(default)]
-    stop_sequences: Vec<String>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
+    pub(crate) stop_sequences: Vec<String>,
+    pub(crate) temperature: Option<f32>,
+    pub(crate) top_p: Option<f32>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum SystemField {
+pub(crate) enum SystemField {
     Text(String),
     Blocks(Vec<SystemBlock>),
 }
 
 #[derive(Deserialize)]
-struct SystemBlock {
+pub(crate) struct SystemBlock {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct AnthropicMessage {
-    role: String,
-    content: AnthropicContent,
+pub(crate) struct AnthropicMessage {
+    pub(crate) role: String,
+    pub(crate) content: AnthropicContent,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum AnthropicContent {
+pub(crate) enum AnthropicContent {
     Text(String),
     Blocks(Vec<Block>),
 }
 
-#[derive(Deserialize)]
-struct Block {
+#[derive(Default, Deserialize)]
+pub(crate) struct Block {
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
     // text
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     // tool_use
-    name: Option<String>,
-    input: Option<Value>,
+    pub(crate) name: Option<String>,
+    pub(crate) input: Option<Value>,
     // tool_result
-    content: Option<ToolResultContent>,
+    pub(crate) content: Option<ToolResultContent>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ToolResultContent {
+pub(crate) enum ToolResultContent {
     Text(String),
     Blocks(Vec<Block>),
 }
 
 #[derive(Deserialize)]
-struct ToolDef {
-    name: String,
-    description: Option<String>,
-    input_schema: Option<Value>,
+pub(crate) struct ToolDef {
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) input_schema: Option<Value>,
 }
 
 /// Serializes JSON the way Python's `json.dumps` does (`", "` and `": "`
@@ -205,7 +205,7 @@ fn infer_tool_name(input: &Value, tools: &[ToolSpec]) -> Option<String> {
 /// upstream Qwen chat template: tools advertised in the system turn inside
 /// `<tools>` tags, assistant tool calls as `<tool_call>` JSON, and tool
 /// results wrapped in `<tool_response>` inside a user turn.
-fn render_prompt(req: &MessagesReq, gen_cue: &str) -> Result<String> {
+pub(crate) fn render_prompt(req: &MessagesReq, gen_cue: &str) -> Result<String> {
     let system = match &req.system {
         None => None,
         Some(SystemField::Text(text)) => Some(text.clone()),
@@ -459,15 +459,10 @@ fn render_assistant_content(content: &AnthropicContent) -> Result<String> {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str("<tool_call>\n{\"name\": ");
-                out.push_str(&spaced_json(&Value::String(
-                    block.name.clone().unwrap_or_default(),
-                )));
-                out.push_str(", \"arguments\": ");
-                out.push_str(&spaced_json(
+                out.push_str(&tool_call_markup(
+                    block.name.as_deref().unwrap_or_default(),
                     &block.input.clone().unwrap_or_else(|| json!({})),
                 ));
-                out.push_str("}\n</tool_call>");
             }
             // thinking / redacted_thinking are not replayable into the prompt
             _ => {}
@@ -658,8 +653,16 @@ fn parse_tool_call(raw: &str, tools: &[ToolSpec]) -> ParsedEvent {
     }
 }
 
+pub(crate) fn tool_call_markup(name: &str, input: &Value) -> String {
+    format!(
+        "{TOOL_OPEN}\n{{\"name\": {}, \"arguments\": {}}}\n{TOOL_CLOSE}",
+        spaced_json(&Value::String(name.to_owned())),
+        spaced_json(input)
+    )
+}
+
 /// Last-resort passthrough when a malformed tool call cannot be retried.
-fn malformed_fallback(raw: &str) -> String {
+pub(crate) fn malformed_fallback(raw: &str) -> String {
     format!("{TOOL_OPEN}\n{raw}\n{TOOL_CLOSE}")
 }
 
